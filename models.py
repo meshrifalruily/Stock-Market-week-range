@@ -1,6 +1,15 @@
 from pydantic import BaseModel
 from typing import List, Optional
 
+class NextDayTradePlan(BaseModel):
+    watch_stock: str
+    entry_condition: str
+    invalidation_condition: str
+    target_plan: str
+    gap_up_plan: str
+    gap_down_plan: str
+    risk_note: str
+
 class StockAnalysis(BaseModel):
     stock_name: str
     ticker: str
@@ -9,6 +18,11 @@ class StockAnalysis(BaseModel):
     stop_loss: float
     target_price: float
     risk_reward_ratio: float
+    score: int
+    support_level: float
+    resistance_level: float
+    atr: float
+    next_day_plan: NextDayTradePlan
     key_reasons: List[str]
     confidence_level: str
 

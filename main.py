@@ -1,9 +1,9 @@
-from fastapi import FastAPI, BackgroundTasks, Request
+from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from typing import List, Optional
-from models import ScanResponse, StockAnalysis, TradeSetupRequest, EvaluationResponse
+from models import ScanResponse, TradeSetupRequest, EvaluationResponse
 from scanner import TasiScanner
-from tickers import TASI_TICKERS
+from tickers import get_main_market_tickers
 import uvicorn
 
 app = FastAPI(title="TASI Swing Trader API", description="AI Financial Analyst for Saudi Stock Market")
@@ -64,7 +64,19 @@ async def dashboard():
         .controls {
             display: flex;
             justify-content: center;
+            align-items: center;
+            gap: 1rem;
             margin-bottom: 1rem;
+        }
+
+        .source-select {
+            background-color: var(--card-bg);
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 0.5rem;
+            padding: 0.75rem 1rem;
+            font-family: 'Cairo', sans-serif;
+            font-weight: 700;
         }
 
         button {
@@ -156,6 +168,18 @@ async def dashboard():
         .confidence-عالية { background-color: rgba(16, 185, 129, 0.2); color: var(--accent-green); }
         .confidence-متوسطة { background-color: rgba(245, 158, 11, 0.2); color: #f59e0b; }
 
+        .score-badge {
+            margin-top: 0.6rem;
+            display: inline-block;
+            background-color: rgba(59, 130, 246, 0.16);
+            color: #93c5fd;
+            border: 1px solid rgba(147, 197, 253, 0.24);
+            padding: 0.25rem 0.7rem;
+            border-radius: 0.4rem;
+            font-size: 0.85rem;
+            font-weight: 700;
+        }
+
         .price-row {
             display: grid;
             grid-template-columns: 1fr 1fr 1fr;
@@ -166,6 +190,58 @@ async def dashboard():
 
         .price-item span { display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.4rem; }
         .price-item strong { font-size: 1.2rem; }
+
+        .level-row {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 0.75rem;
+            margin-bottom: 1.4rem;
+        }
+
+        .level-item {
+            background-color: rgba(15, 23, 42, 0.65);
+            border: 1px solid var(--border-color);
+            border-radius: 0.5rem;
+            padding: 0.75rem;
+            text-align: center;
+        }
+
+        .level-item span { display: block; color: var(--text-secondary); font-size: 0.75rem; margin-bottom: 0.25rem; }
+        .level-item strong { font-size: 0.95rem; }
+
+        .plan-box {
+            background-color: rgba(15, 23, 42, 0.72);
+            border: 1px solid var(--border-color);
+            border-radius: 0.6rem;
+            padding: 1rem;
+            margin-bottom: 1.4rem;
+        }
+
+        .plan-title {
+            color: #93c5fd;
+            font-size: 1rem;
+            font-weight: 800;
+            margin-bottom: 0.85rem;
+        }
+
+        .plan-list {
+            list-style: none;
+            padding: 0;
+            margin: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 0.7rem;
+        }
+
+        .plan-list li {
+            color: var(--text-secondary);
+            font-size: 0.86rem;
+            line-height: 1.65;
+        }
+
+        .plan-list strong {
+            color: var(--text-primary);
+        }
 
         .rr-badge {
             background-color: rgba(16, 185, 129, 0.1);
@@ -218,6 +294,8 @@ async def dashboard():
 
         @media (max-width: 768px) {
             .grid { grid-template-columns: 1fr; }
+            .controls { flex-direction: column; }
+            button, .source-select { width: 100%; }
         }
     </style>
 </head>
@@ -232,12 +310,17 @@ async def dashboard():
 
     <div class="container">
         <div class="controls">
+            <select id="sourceSelect" class="source-select">
+                <option value="auto">المصدر: تلقائي</option>
+                <option value="yfinance">المصدر: Yahoo Finance</option>
+                <option value="investing">المصدر: Investing.com</option>
+            </select>
             <button id="scanBtn" onclick="runScan()">بدء فحص الفرص السوقية</button>
         </div>
 
         <div id="loading" class="loading">
             <div class="spinner"></div>
-            <p style="margin-top: 1rem; color: var(--text-secondary);">جاري تحليل بيانات تاسي المباشرة من ياهو فايننس... <br><small>يستغرق الأمر حوالي 5-10 ثوانٍ</small></p>
+            <p style="margin-top: 1rem; color: var(--text-secondary);">جاري تحليل أسهم السوق الرئيسية من ياهو فايننس... <br><small>قد يستغرق الفحص الكامل دقيقة أو أكثر حسب الاتصال وعدد الرموز المتاحة.</small></p>
         </div>
 
         <div id="results" style="display: none;">
@@ -256,6 +339,7 @@ async def dashboard():
                         <th>وقف الخسارة</th>
                         <th>الهدف</th>
                         <th>معدل المخاطرة</th>
+                        <th>الدرجة</th>
                     </tr>
                 </thead>
                 <tbody id="otherCandidates"></tbody>
@@ -270,6 +354,7 @@ async def dashboard():
             const resultsDiv = document.getElementById('results');
             const topDiv = document.getElementById('topOpportunities');
             const otherBody = document.getElementById('otherCandidates');
+            const source = document.getElementById('sourceSelect').value;
 
             btn.disabled = true;
             btn.innerText = "جاري الفحص...";
@@ -277,7 +362,7 @@ async def dashboard():
             resultsDiv.style.display = "none";
 
             try {
-                const response = await fetch('/scan');
+                const response = await fetch(`/scan?source=${encodeURIComponent(source)}`);
                 const data = await response.json();
 
                 document.getElementById('dataDate').innerText = data.data_date;
@@ -291,6 +376,7 @@ async def dashboard():
                                 <div>
                                     <div class="ticker-badge">${stock.ticker}</div>
                                     <div style="margin-top: 0.6rem; font-weight: 700; font-size: 1.2rem;">${stock.stock_name}</div>
+                                    <div class="score-badge">درجة الفرصة ${stock.score}/100</div>
                                 </div>
                                 <span class="confidence-badge confidence-${stock.confidence_level}">ثقة ${stock.confidence_level}</span>
                             </div>
@@ -299,7 +385,23 @@ async def dashboard():
                                 <div class="price-item"><span style="color:var(--accent-red)">وقف الخسارة</span><strong>${stock.stop_loss}</strong></div>
                                 <div class="price-item"><span style="color:var(--accent-green)">الهدف المتوقع</span><strong>${stock.target_price}</strong></div>
                             </div>
+                            <div class="level-row">
+                                <div class="level-item"><span>الدعم</span><strong>${stock.support_level}</strong></div>
+                                <div class="level-item"><span>المقاومة</span><strong>${stock.resistance_level}</strong></div>
+                                <div class="level-item"><span>ATR</span><strong>${stock.atr}</strong></div>
+                            </div>
                             <div class="rr-badge">معدل الربح إلى المخاطرة: <strong>${stock.risk_reward_ratio}</strong></div>
+                            <div class="plan-box">
+                                <div class="plan-title">خطة تداول لليوم التالي: ${stock.next_day_plan.watch_stock}</div>
+                                <ul class="plan-list">
+                                    <li><strong>شرط الدخول:</strong> ${stock.next_day_plan.entry_condition}</li>
+                                    <li><strong>نقطة الإلغاء:</strong> ${stock.next_day_plan.invalidation_condition}</li>
+                                    <li><strong>الهدف:</strong> ${stock.next_day_plan.target_plan}</li>
+                                    <li><strong>فجوة صاعدة:</strong> ${stock.next_day_plan.gap_up_plan}</li>
+                                    <li><strong>فجوة هابطة:</strong> ${stock.next_day_plan.gap_down_plan}</li>
+                                    <li><strong>إدارة المخاطر:</strong> ${stock.next_day_plan.risk_note}</li>
+                                </ul>
+                            </div>
                             <ul class="reasons">
                                 ${stock.key_reasons.map(r => `<li>${r}</li>`).join('')}
                             </ul>
@@ -319,6 +421,7 @@ async def dashboard():
                             <td style="color: var(--accent-red)">${stock.stop_loss}</td>
                             <td style="color: var(--accent-green)">${stock.target_price}</td>
                             <td><strong>${stock.risk_reward_ratio}</strong></td>
+                            <td><strong>${stock.score}/100</strong></td>
                         </tr>
                     `;
                     otherBody.innerHTML += row;
@@ -607,15 +710,16 @@ async def api_evaluate_setup(setup: TradeSetupRequest):
     return result
 
 @app.get("/scan", response_model=ScanResponse, tags=["Analysis"])
-async def scan_market(limit: Optional[int] = None):
+async def scan_market(limit: Optional[int] = None, source: str = "auto"):
     """
     Scans the TASI market for swing trading opportunities based on the strategy in GEMINI.md.
     """
-    tickers_to_scan = TASI_TICKERS[:limit] if limit else TASI_TICKERS
-    scanner = TasiScanner(tickers_to_scan)
+    main_market_tickers = get_main_market_tickers()
+    tickers_to_scan = main_market_tickers[:limit] if limit else main_market_tickers
+    scanner = TasiScanner(tickers_to_scan, data_source=source)
     top_3, others, data_date = scanner.scan_all()
     
-    market_overview = f"تم فحص {len(tickers_to_scan)} سهم. تم العثور على {len(top_3) + len(others)} فرص."
+    market_overview = f"تم فحص {len(tickers_to_scan)} سهم من السوق الرئيسية. مصدر البيانات: {scanner.data_source}. تم العثور على {len(top_3) + len(others)} فرص."
     
     return ScanResponse(
         top_opportunities=top_3,
@@ -625,14 +729,14 @@ async def scan_market(limit: Optional[int] = None):
     )
 
 @app.post("/scan-custom", response_model=ScanResponse, tags=["Analysis"])
-async def scan_custom_tickers(tickers: List[str]):
+async def scan_custom_tickers(tickers: List[str], source: str = "auto"):
     """
     Scans a custom list of TASI tickers. Tickers should follow the format 'XXXX.SR'.
     """
-    scanner = TasiScanner(tickers)
+    scanner = TasiScanner(tickers, data_source=source)
     top_3, others, data_date = scanner.scan_all()
     
-    market_overview = f"تم فحص {len(tickers)} سهم مخصص. تم العثور على {len(top_3) + len(others)} فرص."
+    market_overview = f"تم فحص {len(tickers)} سهم مخصص. مصدر البيانات: {scanner.data_source}. تم العثور على {len(top_3) + len(others)} فرص."
     
     return ScanResponse(
         top_opportunities=top_3,

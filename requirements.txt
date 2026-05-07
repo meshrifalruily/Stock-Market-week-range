@@ -1,6 +1,8 @@
 fastapi
 uvicorn
 yfinance
+investpy
 pandas
 pandas_ta
 pydantic
+setuptools
