@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>التقييم الاحترافي | TASI Analyst</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --card-bg: #1e293b;
+            --accent-green: #10b981;
+            --accent-red: #ef4444;
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --border-color: #334155;
+        }
+
+        body {
+            font-family: 'Cairo', sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-primary);
+            margin: 0;
+            padding: 0;
+            min-height: 100vh;
+        }
+
+        header {
+            padding: 2rem;
+            text-align: center;
+            background: #1e293b;
+            border-bottom: 2px solid var(--accent-green);
+        }
+
+        .container {
+            max-width: 900px;
+            margin: 2rem auto;
+            padding: 0 1rem;
+        }
+
+        .form-card {
+            background: var(--card-bg);
+            padding: 2rem;
+            border-radius: 1rem;
+            border: 1px solid var(--border-color);
+            margin-bottom: 2rem;
+        }
+
+        .form-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1.5rem;
+        }
+
+        .form-group {
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+        }
+
+        label { font-weight: 600; color: var(--text-secondary); }
+
+        input, select {
+            background: var(--bg-color);
+            border: 1px solid var(--border-color);
+            padding: 0.8rem;
+            border-radius: 0.5rem;
+            color: white;
+            font-family: 'Cairo', sans-serif;
+        }
+
+        button {
+            background: var(--accent-green);
+            color: white;
+            border: none;
+            padding: 1rem;
+            border-radius: 0.5rem;
+            font-weight: 700;
+            cursor: pointer;
+            margin-top: 1.5rem;
+            width: 100%;
+            font-family: 'Cairo', sans-serif;
+            font-size: 1.1rem;
+        }
+
+        .report-section {
+            display: none;
+            margin-top: 2rem;
+        }
+
+        .step-card {
+            background: var(--card-bg);
+            border-right: 4px solid var(--border-color);
+            padding: 1.5rem;
+            margin-bottom: 1rem;
+            border-radius: 0.5rem;
+        }
+
+        .step-card.Positive { border-right-color: var(--accent-green); }
+        .step-card.Negative { border-right-color: var(--accent-red); }
+        .step-card.Neutral { border-right-color: #f59e0b; }
+
+        .step-title { font-weight: 700; font-size: 1.1rem; margin-bottom: 0.5rem; color: var(--accent-green); }
+        .step-content { color: var(--text-secondary); line-height: 1.6; white-space: pre-wrap; }
+
+        .score-box {
+            text-align: center;
+            padding: 2rem;
+            background: var(--bg-color);
+            border-radius: 1rem;
+            border: 2px solid var(--accent-green);
+            margin-bottom: 2rem;
+        }
+
+        .score-value { font-size: 3rem; font-weight: 800; color: var(--accent-green); }
+        .recommendation { font-size: 1.5rem; font-weight: 700; margin-top: 0.5rem; }
+
+        .nav-links {
+            margin-bottom: 2rem;
+            text-align: center;
+        }
+
+        .nav-links a {
+            color: var(--accent-green);
+            text-decoration: none;
+            margin: 0 1rem;
+            font-weight: 600;
+        }
+
+        .loading { display: none; text-align: center; margin: 2rem 0; }
+        
+        .spinner {
+            border: 4px solid rgba(255, 255, 255, 0.1);
+            width: 40px;
+            height: 40px;
+            border-radius: 50%;
+            border-left-color: var(--accent-green);
+            animation: spin 1s linear infinite;
+            display: inline-block;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>المحلل الفني الاحترافي</h1>
+        <p>تقييم نقدي متعمق لصفقاتك في سوق الأسهم السعودي</p>
+    </header>
+
+    <div class="container">
+        <div class="nav-links">
+            <a href="/">← العودة للوحة التحليل العام</a>
+        </div>
+
+        <div class="form-card">
+            <div class="form-grid">
+                <div class="form-group">
+                    <label>رمز السهم (مثال: 1120.SR)</label>
+                    <input type="text" id="ticker" placeholder="1120.SR" value="1120.SR">
+                </div>
+                <div class="form-group">
+                    <label>سعر الدخول</label>
+                    <input type="number" id="entry" step="0.01">
+                </div>
+                <div class="form-group">
+                    <label>وقف الخسارة</label>
+                    <input type="number" id="sl" step="0.01">
+                </div>
+                <div class="form-group">
+                    <label>الهدف</label>
+                    <input type="number" id="target" step="0.01">
+                </div>
+            </div>
+            <button onclick="evaluateTrade()">تقييم الصفقة الآن</button>
+        </div>
+
+        <div id="loading" class="loading">
+            <div class="spinner"></div>
+            <p>جاري التحليل النقدي للصفقة بمنظور المؤسسات المالية...</p>
+        </div>
+
+        <div id="report" class="report-section">
+            <div class="score-box">
+                <div style="color: var(--text-secondary); margin-bottom: 0.5rem;">تحليل سهم <span id="reportStockName" style="color: white; font-weight: 700;"></span></div>
+                <div style="display: flex; justify-content: center; gap: 2rem; margin-bottom: 1.5rem; font-size: 0.9rem;">
+                    <div>سعر السوق الحالي: <span id="marketPrice" style="color: var(--accent-green); font-weight: 700;"></span></div>
+                    <div>سعر دخولك: <span id="userEntry" style="color: #f59e0b; font-weight: 700;"></span></div>
+                </div>
+                <div id="entryWarn" style="display:none; background: rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.4); color:#fca5a5; border-radius:0.6rem; padding:0.7rem; margin-bottom:1.2rem; font-weight:700;"></div>
+                <div style="color: var(--text-secondary)">درجة جودة الصفقة</div>
+                <div id="finalScore" class="score-value">0/10</div>
+                <div id="finalRec" class="recommendation">هل أدخل الصفقة؟ --</div>
+                <div style="display:flex; justify-content:center; gap:1.5rem; margin-top:1rem; flex-wrap:wrap; font-size:0.9rem;">
+                    <div>جودة الإعداد: <strong id="setupQuality" style="color: var(--accent-green);">-</strong>/100</div>
+                    <div>جودة الأسعار: <strong id="priceQuality" style="color: #f59e0b;">-</strong>/100</div>
+                    <div>R/R الصافي: <strong id="netRR" style="color: #93c5fd;">-</strong></div>
+                </div>
+            </div>
+            <div id="stepsContainer"></div>
+        </div>
+    </div>
+
+    <script>
+        async function evaluateTrade() {
+            const req = {
+                ticker: document.getElementById('ticker').value,
+                entry_price: parseFloat(document.getElementById('entry').value),
+                stop_loss: parseFloat(document.getElementById('sl').value),
+                target_price: parseFloat(document.getElementById('target').value)
+            };
+
+            if (!req.ticker || !req.entry_price || !req.stop_loss || !req.target_price) {
+                alert("يرجى ملء جميع الحقول");
+                return;
+            }
+
+            document.getElementById('loading').style.display = 'block';
+            document.getElementById('report').style.display = 'none';
+
+            try {
+                const response = await fetch('/api/evaluate', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(req)
+                });
+                const data = await response.json();
+
+                document.getElementById('reportStockName').innerText = data.stock_name + " (" + data.ticker + ")";
+                document.getElementById('marketPrice').innerText = data.current_price + " ر.س";
+                document.getElementById('userEntry').innerText = req.entry_price + " ر.س";
+                document.getElementById('finalScore').innerText = data.score + "/10";
+                document.getElementById('finalRec').innerText = "هل أدخل الصفقة؟ " + data.recommendation;
+                document.getElementById('setupQuality').innerText = data.setup_quality ?? "-";
+                document.getElementById('priceQuality').innerText = data.price_quality ?? "-";
+                document.getElementById('netRR').innerText = data.net_risk_reward ?? "-";
+                const entryWarn = document.getElementById('entryWarn');
+                if (data.entry_deviation_pct != null && Math.abs(data.entry_deviation_pct) > 5) {
+                    entryWarn.style.display = "block";
+                    entryWarn.innerText = `⚠️ سعر دخولك يبعد ${data.entry_deviation_pct}% عن السوق (${data.current_price} ر.س) — دخول غير واقعي`;
+                } else {
+                    entryWarn.style.display = "none";
+                }
+                
+                const container = document.getElementById('stepsContainer');
+                container.innerHTML = "";
+                
+                data.steps.forEach(step => {
+                    const stepDiv = `
+                        <div class="step-card ${step.status}">
+                            <div class="step-title">${step.title}</div>
+                            <div class="step-content">${step.content}</div>
+                        </div>
+                    `;
+                    container.innerHTML += stepDiv;
+                });
+
+                document.getElementById('report').style.display = 'block';
+            } catch (error) {
+                alert("حدث خطأ أثناء التقييم");
+            } finally {
+                document.getElementById('loading').style.display = 'none';
+            }
+        }
+    </script>
+</body>
+</html>

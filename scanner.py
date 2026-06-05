@@ -11,6 +11,20 @@ import pandas_ta as ta
 from market_calendar import filter_to_analysis_date, previous_saudi_trading_day
 from typing import List, Optional, Tuple, Dict
 from models import BacktestSummary, BacktestTrade, MarketRegime, NextDayTradePlan, StockAnalysis
+from trading_costs import gross_result_r, net_result_r
+from config import (
+    BASE_MIN_SCORE,
+    STRONG_MARKET_MIN_SCORE,
+    WEAK_MARKET_MIN_SCORE,
+    STRONG_MARKET_SCORE,
+    WEAK_MARKET_SCORE,
+    WEAK_MARKET_MAX_RESULTS,
+    RS_LOOKBACK_PERIODS,
+    RS_LOOKBACK_WEIGHTS,
+    RS_MIN_RATING,
+    PRICE_CACHE_ENABLED,
+)
+from storage import save_bulk_prices, load_bulk_prices
 
 MIN_PRICE = 5
 MIN_DAILY_TURNOVER = 5_000_000
@@ -27,10 +41,12 @@ class TasiScanner:
         self.batch_size = 60
         self.data_source = data_source if data_source in {"auto", "yfinance", "investing"} else "auto"
         self.analysis_date = previous_saudi_trading_day()
+        self._index_df: Optional[pd.DataFrame] = None
         self.last_scan_stats = {
             "fresh_data_count": 0,
             "stale_data_count": 0,
             "missing_data_count": 0,
+            "applied_min_score": BASE_MIN_SCORE,
         }
 
     @staticmethod
@@ -43,6 +59,151 @@ class TasiScanner:
         support = float(below_price.max()) if not below_price.empty else float(recent["Low"].min())
         resistance = float(above_price.min()) if not above_price.empty else float(recent["High"].max())
         return round(support, 2), round(resistance, 2)
+
+    @staticmethod
+    def _cluster_levels(df: pd.DataFrame, current_price: float, atr: float) -> Tuple[float, float]:
+        """Cluster recent swing pivots into touch-weighted support/resistance.
+
+        A level tested several times is stronger than a single passing extreme,
+        so we collect local pivots, merge ones within an ATR tolerance, and pick
+        the most-touched cluster on each side of price.
+        """
+        recent = df.tail(120)
+        if len(recent) < 20:
+            return TasiScanner._nearest_levels(df, current_price)
+
+        highs = recent["High"].values
+        lows = recent["Low"].values
+        span = 3
+        pivots: List[float] = []
+        for i in range(span, len(recent) - span):
+            if highs[i] == max(highs[i - span:i + span + 1]):
+                pivots.append(float(highs[i]))
+            if lows[i] == min(lows[i - span:i + span + 1]):
+                pivots.append(float(lows[i]))
+        if not pivots:
+            return TasiScanner._nearest_levels(df, current_price)
+
+        tolerance = max(atr, current_price * 0.01)
+        pivots.sort()
+        clusters: List[List[float]] = []  # [mean, touch_count, sum]
+        for price in pivots:
+            if clusters and abs(price - clusters[-1][0]) <= tolerance:
+                clusters[-1][2] += price
+                clusters[-1][1] += 1
+                clusters[-1][0] = clusters[-1][2] / clusters[-1][1]
+            else:
+                clusters.append([price, 1, price])
+
+        below = [c for c in clusters if c[0] < current_price]
+        above = [c for c in clusters if c[0] > current_price]
+
+        def strongest(cands: List[List[float]]) -> Optional[float]:
+            if not cands:
+                return None
+            return max(cands, key=lambda c: (c[1], -abs(c[0] - current_price)))[0]
+
+        support = strongest(below)
+        resistance = strongest(above)
+        support = support if support is not None else float(recent["Low"].min())
+        resistance = resistance if resistance is not None else float(recent["High"].max())
+        return round(support, 2), round(resistance, 2)
+
+    @staticmethod
+    def _weekly_trend_aligned(df: pd.DataFrame) -> Optional[bool]:
+        """Multi-timeframe filter: confirm a rising trend on the weekly chart.
+
+        Resamples daily bars into Saudi trading weeks (ending Thursday) and
+        requires price above the 10-week average, that average rising over the
+        30-week, and a higher close than four weeks ago.
+        """
+        if len(df) < 70:
+            return None
+        weekly = (
+            df.resample("W-THU")
+            .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+            .dropna()
+        )
+        if len(weekly) < 12:
+            return None
+        w_close = weekly["Close"]
+        w_sma10 = ta.sma(w_close, length=10)
+        if w_sma10 is None or pd.isna(w_sma10.iloc[-1]):
+            return None
+
+        price = float(w_close.iloc[-1])
+        aligned = price > float(w_sma10.iloc[-1])
+        if len(weekly) >= 30:
+            w_sma30 = ta.sma(w_close, length=30)
+            if w_sma30 is not None and not pd.isna(w_sma30.iloc[-1]):
+                aligned = aligned and float(w_sma10.iloc[-1]) > float(w_sma30.iloc[-1])
+        if len(w_close) >= 5:
+            aligned = aligned and price >= float(w_close.iloc[-5])
+        return bool(aligned)
+
+    @staticmethod
+    def _detect_vcp(df: pd.DataFrame) -> bool:
+        """Approximate Minervini's Volatility Contraction Pattern.
+
+        Looks for successively tighter price ranges over the last three ~2-week
+        windows, a tight final contraction, and volume dry-up versus the prior
+        baseline — the classic 'coiling before breakout' footprint.
+        """
+        if len(df) < 60:
+            return False
+        recent = df.tail(30)
+        window = 10
+        ranges: List[float] = []
+        for start in range(0, 30, window):
+            chunk = recent.iloc[start:start + window]
+            if len(chunk) < window:
+                continue
+            mean_close = float(chunk["Close"].mean())
+            if mean_close <= 0:
+                return False
+            ranges.append((float(chunk["High"].max()) - float(chunk["Low"].min())) / mean_close)
+        if len(ranges) < 3:
+            return False
+
+        contracting = ranges[0] > ranges[1] > ranges[2]
+        tight_final = ranges[2] < 0.08
+        last_vol = float(recent["Volume"].tail(10).mean())
+        baseline_vol = float(df["Volume"].tail(50).head(40).mean())
+        dry_up = baseline_vol > 0 and last_vol < baseline_vol
+        return bool(contracting and tight_final and dry_up)
+
+    @staticmethod
+    def _volume_signals(df: pd.DataFrame) -> dict:
+        """Directional volume: OBV trend, up/down volume ratio, pocket pivot."""
+        result = {"obv_trend": None, "up_down_volume_ratio": None, "pocket_pivot": False}
+        if len(df) < 30:
+            return result
+
+        obv = ta.obv(df["Close"], df["Volume"])
+        if obv is not None and len(obv) >= 20:
+            obv_sma = ta.sma(obv, length=20)
+            if obv_sma is not None and not pd.isna(obv_sma.iloc[-1]):
+                if float(obv.iloc[-1]) > float(obv_sma.iloc[-1]):
+                    result["obv_trend"] = "صاعد"
+                elif float(obv.iloc[-1]) < float(obv_sma.iloc[-1]):
+                    result["obv_trend"] = "هابط"
+                else:
+                    result["obv_trend"] = "محايد"
+
+        recent = df.tail(50)
+        change = recent["Close"].diff()
+        up_vol = float(recent.loc[change > 0, "Volume"].sum())
+        down_vol = float(recent.loc[change < 0, "Volume"].sum())
+        if down_vol > 0:
+            result["up_down_volume_ratio"] = round(up_vol / down_vol, 2)
+
+        if float(df.iloc[-1]["Close"]) > float(df.iloc[-2]["Close"]):
+            prior10 = df.tail(11).iloc[:-1]
+            down_days = prior10[prior10["Close"].diff() < 0]
+            max_down_vol = float(down_days["Volume"].max()) if not down_days.empty else 0.0
+            if max_down_vol > 0 and float(df.iloc[-1]["Volume"]) > max_down_vol:
+                result["pocket_pivot"] = True
+        return result
 
     @staticmethod
     def _build_next_day_plan(
@@ -196,13 +357,33 @@ class TasiScanner:
 
     def fetch_bulk_data(self) -> pd.DataFrame:
         if self.data_source == "investing":
-            return self._fetch_investing_data()
+            data = self._fetch_investing_data()
+        else:
+            data = self._fetch_yfinance_data()
+            if self.data_source != "yfinance" and data.empty:
+                data = self._fetch_investing_data()
 
-        yfinance_data = self._fetch_yfinance_data()
-        if self.data_source == "yfinance" or not yfinance_data.empty:
-            return yfinance_data
+        if not PRICE_CACHE_ENABLED:
+            return data
 
-        return self._fetch_investing_data()
+        if not data.empty:
+            try:
+                save_bulk_prices(data, self.tickers)
+            except Exception as exc:
+                print(f"Price cache write failed: {exc}")
+            return data
+
+        # Live sources returned nothing — fall back to the cached snapshot so a
+        # rate-limit blip doesn't kill the whole scan. scan_all still enforces
+        # analysis-date freshness, so a stale cache simply yields no signals.
+        try:
+            cached = load_bulk_prices(self.tickers)
+            if not cached.empty:
+                print("Live data empty; using cached daily prices as fallback.")
+                return cached
+        except Exception as exc:
+            print(f"Price cache read failed: {exc}")
+        return data
 
     def _flatten_price_data(self, data: pd.DataFrame) -> pd.DataFrame:
         if data.empty:
@@ -211,6 +392,148 @@ class TasiScanner:
             data.columns = data.columns.get_level_values(0)
         data = filter_to_analysis_date(data, self.analysis_date, require_exact=True)
         return data.dropna(subset=["Close"])
+
+    def _load_index_data(self) -> pd.DataFrame:
+        """Load and cache TASI index data once per scan (reused by regime + RS)."""
+        if self._index_df is not None:
+            return self._index_df
+        try:
+            idx = yf.download("^TASI.SR", period="1y", interval="1d", progress=False, repair=True)
+            idx = self._flatten_price_data(idx)
+        except Exception as exc:
+            print(f"Index data load failed: {exc}")
+            idx = pd.DataFrame()
+        self._index_df = idx
+        return idx
+
+    def compute_relative_strength(self, bulk_data: Optional[pd.DataFrame]) -> Dict[str, dict]:
+        """IBD-style relative strength vs the index, mapped to a 1-99 percentile.
+
+        Weighted out/under-performance over 3/6/9/12 months, then ranked across
+        the whole scanned universe so a high RS means 'stronger than its peers',
+        not just 'in an uptrend'. All tickers share Saudi trading days, so
+        positional alignment from the latest bar is exact enough.
+        """
+        index_df = self._load_index_data()
+        if (
+            index_df.empty
+            or bulk_data is None
+            or bulk_data.empty
+            or not isinstance(bulk_data.columns, pd.MultiIndex)
+        ):
+            return {}
+
+        index_close = index_df["Close"]
+        raw_scores: Dict[str, float] = {}
+        for ticker in self.tickers:
+            if ticker not in bulk_data.columns.get_level_values(0):
+                continue
+            ticker_df = bulk_data[ticker].dropna()
+            if not self._has_exact_analysis_date(ticker_df):
+                continue
+            close = ticker_df["Close"]
+            if len(close) <= RS_LOOKBACK_PERIODS[0]:
+                continue
+
+            weighted = 0.0
+            total_weight = 0.0
+            for period, weight in zip(RS_LOOKBACK_PERIODS, RS_LOOKBACK_WEIGHTS):
+                if len(close) > period and len(index_close) > period:
+                    stock_ret = (close.iloc[-1] / close.iloc[-1 - period] - 1) * 100
+                    index_ret = (index_close.iloc[-1] / index_close.iloc[-1 - period] - 1) * 100
+                    weighted += weight * (stock_ret - index_ret)
+                    total_weight += weight
+            if total_weight > 0:
+                raw_scores[ticker] = weighted / total_weight
+
+        if not raw_scores:
+            return {}
+
+        ordered = sorted(raw_scores, key=lambda t: raw_scores[t])
+        count = len(ordered)
+        ranks: Dict[str, dict] = {}
+        for position, ticker in enumerate(ordered):
+            percentile = int(round((position / (count - 1)) * 98)) + 1 if count > 1 else 50
+            ranks[ticker] = {"rating": percentile, "rs_pct": round(raw_scores[ticker], 2)}
+        return ranks
+
+    def _relative_strength_vs_index(self, stock_df: pd.DataFrame) -> Optional[float]:
+        """Weighted out/under-performance of one stock vs the index (no percentile).
+
+        Positive means the stock is beating TASI on a blended 3/6/9/12-month
+        basis — the single-name version of compute_relative_strength, used by the
+        trade evaluator where there's no universe to rank against.
+        """
+        index_df = self._load_index_data()
+        if index_df.empty:
+            return None
+        close = stock_df["Close"]
+        index_close = index_df["Close"]
+        if len(close) <= RS_LOOKBACK_PERIODS[0]:
+            return None
+
+        weighted = 0.0
+        total_weight = 0.0
+        for period, weight in zip(RS_LOOKBACK_PERIODS, RS_LOOKBACK_WEIGHTS):
+            if len(close) > period and len(index_close) > period:
+                stock_ret = (close.iloc[-1] / close.iloc[-1 - period] - 1) * 100
+                index_ret = (index_close.iloc[-1] / index_close.iloc[-1 - period] - 1) * 100
+                weighted += weight * (stock_ret - index_ret)
+                total_weight += weight
+        return round(weighted / total_weight, 2) if total_weight > 0 else None
+
+    def _next_earnings_date(self, ticker: str):
+        """Best-effort next earnings date via yfinance (formats vary by version).
+
+        Holding a swing trade through an earnings report is the single biggest
+        overnight gap risk, so we surface it. Returns a date or None; never raises.
+        """
+        try:
+            handle = yf.Ticker(ticker)
+            candidates = []
+            calendar = getattr(handle, "calendar", None)
+            if isinstance(calendar, dict):
+                value = calendar.get("Earnings Date")
+                if isinstance(value, (list, tuple)):
+                    candidates.extend(value)
+                elif value is not None:
+                    candidates.append(value)
+            elif calendar is not None and hasattr(calendar, "loc"):
+                try:
+                    row = calendar.loc["Earnings Date"]
+                    candidates.extend(list(row.values) if hasattr(row, "values") else [row])
+                except Exception:
+                    pass
+
+            future = []
+            for candidate in candidates:
+                try:
+                    parsed = pd.to_datetime(candidate).date()
+                except (TypeError, ValueError):
+                    continue
+                if parsed >= self.analysis_date:
+                    future.append(parsed)
+            return min(future) if future else None
+        except Exception as exc:
+            print(f"Earnings lookup failed for {ticker}: {exc}")
+            return None
+
+    def _flag_earnings_risk(self, stocks: List[StockAnalysis], horizon_days: int = 10) -> None:
+        """Annotate candidates whose earnings fall within the trade horizon."""
+        for stock in stocks:
+            earnings_date = self._next_earnings_date(stock.ticker)
+            if earnings_date is None:
+                continue
+            stock.next_earnings_date = earnings_date.strftime("%Y-%m-%d")
+            days_away = (earnings_date - self.analysis_date).days
+            if 0 <= days_away <= horizon_days:
+                stock.earnings_in_horizon = True
+                stock.quality_warnings.append(
+                    f"تحذير أرباح: إعلان النتائج متوقع خلال {days_away} يوم ({stock.next_earnings_date}). "
+                    "فجوة الأرباح خطر كبير على صفقة سوينغ؛ قلّل الحجم أو تجنّب الاحتفاظ عبر الإعلان."
+                )
+            else:
+                stock.earnings_in_horizon = False
 
     def assess_market_regime(self, bulk_data: Optional[pd.DataFrame] = None) -> MarketRegime:
         reasons = []
@@ -221,8 +544,7 @@ class TasiScanner:
         tasi_sma200 = None
 
         try:
-            tasi_df = yf.download("^TASI.SR", period="1y", interval="1d", progress=False, repair=True)
-            tasi_df = self._flatten_price_data(tasi_df)
+            tasi_df = self._load_index_data()
             if not tasi_df.empty and len(tasi_df) >= 200:
                 last = tasi_df.iloc[-1]
                 data_date = self.analysis_date.strftime("%Y-%m-%d")
@@ -302,10 +624,30 @@ class TasiScanner:
             reasons=reasons,
         )
 
-    def analyze_ticker_data(self, ticker: str, ticker_df: pd.DataFrame) -> Optional[StockAnalysis]:
+    @staticmethod
+    def min_score_for_regime(market_regime: Optional[MarketRegime]) -> int:
+        """Raise the quality bar in weak markets, ease it slightly in strong ones."""
+        if market_regime is None:
+            return BASE_MIN_SCORE
+        if market_regime.score >= STRONG_MARKET_SCORE:
+            return STRONG_MARKET_MIN_SCORE
+        if market_regime.score < WEAK_MARKET_SCORE:
+            return WEAK_MARKET_MIN_SCORE
+        return BASE_MIN_SCORE
+
+    def analyze_ticker_data(
+        self,
+        ticker: str,
+        ticker_df: pd.DataFrame,
+        min_score: int = BASE_MIN_SCORE,
+        rs_info: Optional[dict] = None,
+    ) -> Optional[StockAnalysis]:
         """Analyzes a single ticker's dataframe."""
         if ticker_df.empty or len(ticker_df) < 50:
             return None
+
+        rs_rating = rs_info.get("rating") if rs_info else None
+        relative_strength_pct = rs_info.get("rs_pct") if rs_info else None
 
         # Clean up column names if they are MultiIndex
         if isinstance(ticker_df.columns, pd.MultiIndex):
@@ -375,7 +717,12 @@ class TasiScanner:
         is_uptrend = current_price > sma50 and sma20 > sma50 and current_price > sma200
         if not is_uptrend:
             return None
-            
+
+        # Relative-strength gate: skip the weakest names vs the universe even if
+        # their own trend is intact (only enforced when index-based RS exists).
+        if rs_rating is not None and rs_rating < RS_MIN_RATING:
+            return None
+
         # 2. Momentum Filter: RSI not overbought (>70)
         if rsi < 38 or rsi > 68:
             return None
@@ -399,7 +746,7 @@ class TasiScanner:
         if close_location < MIN_CLOSE_LOCATION:
             return None
 
-        support_level, resistance_level = self._nearest_levels(df, current_price)
+        support_level, resistance_level = self._cluster_levels(df, current_price, atr)
         near_support_pct = ((current_price - support_level) / current_price) * 100 if current_price else 0
         upside_to_resistance_pct = ((resistance_level - current_price) / current_price) * 100 if current_price else 0
         is_breakout = current_price >= resistance_level * 0.995
@@ -434,6 +781,14 @@ class TasiScanner:
         if risk <= 0 or risk_pct > MAX_ENTRY_RISK_PCT or rr_ratio < MIN_RISK_REWARD:
             return None
 
+        # Axis 2 signals: higher-timeframe trend, VCP, directional volume.
+        weekly_trend_aligned = self._weekly_trend_aligned(df)
+        vcp_detected = self._detect_vcp(df)
+        vol_signals = self._volume_signals(df)
+        obv_trend = vol_signals["obv_trend"]
+        up_down_volume_ratio = vol_signals["up_down_volume_ratio"]
+        pocket_pivot = vol_signals["pocket_pivot"]
+
         score = 0
         score += 25
         score += 15 if sma20 > sma50 else 0
@@ -444,8 +799,14 @@ class TasiScanner:
         score += 10 if is_bounce_zone or is_breakout else 4
         score += 5 if rr_ratio >= 2 else 3
         score += 3 if close_location >= 0.65 else 0
+        # Professional confirmation bonuses (saturate at 100).
+        score += 4 if (rs_rating is not None and rs_rating >= 70) else 0
+        score += 6 if weekly_trend_aligned else 0
+        score += 6 if vcp_detected else 0
+        score += 4 if pocket_pivot else 0
+        score += 3 if obv_trend == "صاعد" else 0
         score = min(score, 100)
-        if score < 82:
+        if score < min_score:
             return None
 
         reasons = []
@@ -478,7 +839,48 @@ class TasiScanner:
         reasons.append(f"تأكيد السيولة: الحجم {volume:,.0f} يعادل {volume_ratio:.2f}x متوسط 20 يوم")
         reasons.append(f"العائد إلى المخاطرة حقيقي من الهدف الفني: {rr_ratio:.2f} بدون رفع هدف اصطناعي")
 
+        # Axis 2 reasons and tags.
+        if rs_rating is not None:
+            reasons.append(
+                f"قوة نسبية RS={rs_rating}/99 مقابل المؤشر (أداء نسبي مرجّح {relative_strength_pct:+.1f}%)"
+            )
+            if rs_rating >= 80:
+                strategy_tags.append("RS قائد")
+            elif rs_rating >= 60:
+                strategy_tags.append("RS قوي")
+        if weekly_trend_aligned:
+            reasons.append("تأكيد الإطار الأسبوعي: الاتجاه صاعد على الفريم الأكبر")
+            strategy_tags.append("MTF أسبوعي")
+        elif weekly_trend_aligned is False:
+            quality_warnings.append("الإطار الأسبوعي لم يؤكد الاتجاه بعد؛ الزخم قد يكون يومياً فقط.")
+        if vcp_detected:
+            reasons.append("نمط VCP: تضيّق المدى مع جفاف الحجم قبل الحركة المتوقعة")
+            strategy_tags.append("VCP")
+        if pocket_pivot:
+            reasons.append("Pocket Pivot: قفزة حجم شرائية تفوق أكبر يوم بيعي في آخر 10 جلسات")
+            strategy_tags.append("Pocket Pivot")
+        if obv_trend == "صاعد":
+            ratio_text = f" ونسبة حجم صاعد/هابط {up_down_volume_ratio}" if up_down_volume_ratio else ""
+            reasons.append(f"تراكم على OBV: الاتجاه صاعد{ratio_text}")
+        elif obv_trend == "هابط":
+            quality_warnings.append("مؤشر OBV يميل للتوزيع رغم صعود السعر؛ راقب تأكيد الحجم.")
+
         confidence = "عالية" if score >= 80 else "متوسطة"
+
+        # Axis 3: trade-management plan — trailing stop + scaling out. Raises real
+        # expectancy more than any entry filter: lock partial profit, move to
+        # breakeven, then trail the rest.
+        r_distance = entry_price - stop_loss
+        first_scale = round(entry_price + 1.5 * r_distance, 2)
+        trail_method = (
+            f"وقف متحرك (Chandelier): ثبّت الوقف عند أعلى قمة محققة ناقص 3×ATR ({atr:.2f})، "
+            "أو أسفل SMA20 على أساس الإغلاق — أيهما يحمي الربح أكثر مع بقاء الاتجاه."
+        )
+        scale_out_plan = [
+            f"بِع ثلث المركز عند {first_scale} (1.5R) لتأمين جزء من الربح مبكراً.",
+            "بعد تحقق 1.5R انقل وقف الباقي إلى نقطة الدخول (تعادل) لإلغاء مخاطرة رأس المال.",
+            f"تابِع الباقي بوقف متحرك نحو الهدف {target_price}، واخرج عند كسر بنية الاتجاه أو ضعف الزخم.",
+        ]
 
         # Map to Arabic name
         from tickers import get_stock_display_name
@@ -514,176 +916,329 @@ class TasiScanner:
             setup_type=setup_type,
             strategy_tags=strategy_tags,
             quality_warnings=quality_warnings,
+            rs_rating=rs_rating,
+            relative_strength_pct=relative_strength_pct,
+            weekly_trend_aligned=weekly_trend_aligned,
+            vcp_detected=vcp_detected,
+            pocket_pivot=pocket_pivot,
+            obv_trend=obv_trend,
+            up_down_volume_ratio=up_down_volume_ratio,
+            trail_method=trail_method,
+            scale_out_plan=scale_out_plan,
         )
 
     def evaluate_trade_setup(self, ticker: str, entry: float, sl: float, target: float) -> Optional[Dict]:
-        """Performs a deep professional evaluation of a trade setup."""
-        from models import EvaluationStep, EvaluationResponse
+        """Critically evaluate a user's trade setup with the same engine as the
+        scanner: full trend, relative strength, multi-timeframe, directional
+        volume, clustered levels, net-of-cost R/R, market regime, and earnings.
+
+        Separates 'setup quality' (the stock as an opportunity) from 'price
+        quality' (the entry/stop/target the user typed), so an unrealistic entry
+        can't hide behind a good chart. Any hard problem becomes a blocker that
+        caps the score and forces a NO.
+        """
+        from models import EvaluationStep
         from tickers import TASI_TICKERS_MAP, get_stock_display_name
-        
-        # 1. Market Context (TASI Trend)
+
+        steps = []
+        blockers = []
+
+        # --- Fetch stock data ---
         try:
-            tasi_df = yf.download("^TASI.SR", period="1y", interval="1d", progress=False, repair=True)
-            if isinstance(tasi_df.columns, pd.MultiIndex):
-                tasi_df.columns = tasi_df.columns.get_level_values(0)
-            
-            tasi_df = filter_to_analysis_date(tasi_df, self.analysis_date, require_exact=True)
-            tasi_df = tasi_df.dropna(subset=['Close'])
-            
-            if tasi_df.empty or len(tasi_df) < 50:
-                market_step = EvaluationStep(
-                    title="1. سياق السوق (TASI)",
-                    content="تعذر جلب بيانات المؤشر العام حالياً من ياهو فايننس.",
-                    status="Neutral"
-                )
-            else:
-                tasi_last = tasi_df.iloc[-1]["Close"]
-                tasi_sma50_series = ta.sma(tasi_df["Close"], length=50)
-                tasi_sma50 = tasi_sma50_series.iloc[-1] if tasi_sma50_series is not None else 0
-                
-                tasi_trend = "صاعد" if tasi_last > tasi_sma50 else "هابط/عرضي"
-                tasi_status = "Positive" if tasi_last > tasi_sma50 else "Negative"
-                
-                tasi_last_date = tasi_df.index.max().strftime('%Y-%m-%d')
-                market_step = EvaluationStep(
-                    title="1. سياق السوق (TASI)",
-                    content=f"تاريخ البيانات: {tasi_last_date}\nالمؤشر العام حالياً في مسار {tasi_trend}. السعر {tasi_last:.0f} مقارنة بمتوسط 50 يوم ({tasi_sma50:.0f}).",
-                    status=tasi_status
-                )
-        except Exception as e:
-            print(f"Error fetching TASI: {e}")
-            market_step = EvaluationStep(
-                title="1. سياق السوق (TASI)",
-                content="حدث خطأ أثناء محاولة جلب بيانات المؤشر العام.",
-                status="Neutral"
-            )
-
-        # 2. Sector Analysis
-        ticker_info = TASI_TICKERS_MAP.get(ticker, {"name": get_stock_display_name(ticker), "sector": "غير محدد"})
-        sector = ticker_info.get("sector", "غير محدد")
-        sector_step = EvaluationStep(
-            title="2. تحليل القطاع",
-            content=f"السهم ينتمي لقطاع {sector}. يجب التأكد من تدفق السيولة لهذا القطاع حالياً.",
-            status="Neutral"
-        )
-
-        # 3. Technical Validation
-        df = yf.download(ticker, period="1y", interval="1d", progress=False, repair=True)
+            df = yf.download(ticker, period="1y", interval="1d", progress=False, repair=True)
+        except Exception as exc:
+            print(f"Evaluate fetch failed for {ticker}: {exc}")
+            return None
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
-            
         df = filter_to_analysis_date(df, self.analysis_date, require_exact=True)
-        df = df.dropna(subset=['Close'])
-            
-        if df.empty: return None
-        
+        df = df.dropna(subset=["Close"])
+        if df.empty or len(df) < 50:
+            return None
+
+        # --- Indicators (mirror analyze_ticker_data) ---
         df["SMA20"] = ta.sma(df["Close"], length=20)
         df["SMA50"] = ta.sma(df["Close"], length=50)
+        df["SMA150"] = ta.sma(df["Close"], length=150)
         df["SMA200"] = ta.sma(df["Close"], length=200)
         df["RSI"] = ta.rsi(df["Close"], length=14)
-        macd = ta.macd(df["Close"])
-        df = pd.concat([df, macd], axis=1)
-        
+        df["ATR"] = ta.atr(df["High"], df["Low"], df["Close"], length=14)
+        macd_df = ta.macd(df["Close"])
+        if macd_df is not None:
+            df = pd.concat([df, macd_df], axis=1)
+        df["VolAvg20"] = ta.sma(df["Volume"], length=20)
+
         last = df.iloc[-1]
-        price = last["Close"]
-        rsi = last["RSI"]
-        sma20, sma50, sma200 = last["SMA20"], last["SMA50"], last["SMA200"]
-        
-        tech_points = []
-        tech_status = "Neutral"
-        score = 0
-        
-        if price > sma50: 
-            tech_points.append("السعر فوق متوسط 50 (إيجابي)")
-            score += 2
-        else:
-            tech_points.append("السعر تحت متوسط 50 (سلبي)")
-            
-        if rsi > 70: 
-            tech_points.append("RSI متضخم (مخاطرة عالية)")
-        elif 40 <= rsi <= 60:
-            tech_points.append("RSI في مناطق صحية")
-            score += 1
-            
-        if last["MACD_12_26_9"] > last["MACDs_12_26_9"]:
-            tech_points.append("MACD فوق خط الإشارة (زخم إيجابي)")
-            score += 1
 
-        tech_step = EvaluationStep(
-            title="3. التأكيد الفني",
-            content="\n".join(tech_points),
-            status="Positive" if score >= 3 else "Negative"
+        def _f(col):
+            try:
+                return float(last[col])
+            except (TypeError, ValueError, KeyError):
+                return float("nan")
+
+        price = _f("Close")
+        sma20, sma50, sma150, sma200 = _f("SMA20"), _f("SMA50"), _f("SMA150"), _f("SMA200")
+        rsi = _f("RSI")
+        atr = _f("ATR")
+        macd = _f("MACD_12_26_9")
+        macd_signal = _f("MACDs_12_26_9")
+        volume = _f("Volume")
+        vol_avg20 = _f("VolAvg20")
+        if any(pd.isna(v) for v in [price, sma20, sma50, sma200, rsi, atr]):
+            return None
+
+        stock_name = get_stock_display_name(ticker)
+
+        # --- Derived signals (reuse engine helpers) ---
+        rs_pct = self._relative_strength_vs_index(df)
+        support, resistance = self._cluster_levels(df, price, atr if not pd.isna(atr) else price * 0.02)
+        weekly_aligned = self._weekly_trend_aligned(df)
+        vcp = self._detect_vcp(df)
+        vol_sig = self._volume_signals(df)
+        obv_trend = vol_sig["obv_trend"]
+        volume_ratio = (volume / vol_avg20) if vol_avg20 and not pd.isna(vol_avg20) else 0
+
+        is_full_uptrend = (
+            price > sma50 and price > sma200 and sma20 > sma50
+            and not pd.isna(sma150) and sma50 > sma150 and sma150 > sma200
         )
+        is_basic_uptrend = price > sma50 and sma20 > sma50 and price > sma200
 
-        # 4. Risk Assessment
+        # ===== STEP 1: Market context (direct TASI trend) =====
+        index_df = self._load_index_data()
+        market_status_text = "Neutral"
+        market_bearish = False
+        if not index_df.empty and len(index_df) >= 200:
+            tasi_close = float(index_df["Close"].iloc[-1])
+            tasi_sma50 = float(ta.sma(index_df["Close"], length=50).iloc[-1])
+            tasi_sma200 = float(ta.sma(index_df["Close"], length=200).iloc[-1])
+            above50, above200 = tasi_close > tasi_sma50, tasi_close > tasi_sma200
+            if above50 and above200:
+                label, market_status_text = "صاعد", "Positive"
+            elif above50 or above200:
+                label, market_status_text = "متذبذب", "Neutral"
+            else:
+                label, market_status_text, market_bearish = "هابط", "Negative", True
+            market_content = (
+                f"المؤشر {tasi_close:.0f} مقابل SMA50 ({tasi_sma50:.0f}) وSMA200 ({tasi_sma200:.0f}) — مسار {label}."
+            )
+        else:
+            market_content = "تعذر تقييم اتجاه المؤشر العام حالياً."
+        steps.append(EvaluationStep(title="1. سياق السوق (TASI)", content=market_content, status=market_status_text))
+        if market_bearish:
+            blockers.append("المؤشر العام هابط (تحت 50 و200)؛ بيئة معاكسة للمضاربة الصاعدة.")
+
+        # ===== STEP 2: Trend + relative strength =====
+        if is_full_uptrend:
+            trend_text, trend_status = "اتجاه صاعد كامل: المتوسطات 20/50/150/200 مرتبة إيجابياً.", "Positive"
+        elif is_basic_uptrend:
+            trend_text, trend_status = "اتجاه صاعد أساسي: السعر فوق 50 و200 لكن البنية غير مكتملة.", "Neutral"
+        else:
+            trend_text, trend_status = "السهم ليس في اتجاه صاعد (السعر تحت متوسطات رئيسية).", "Negative"
+            blockers.append("الاتجاه ليس صاعداً؛ المضاربة الصاعدة ضد الاتجاه مخاطرة عالية.")
+        if rs_pct is not None:
+            trend_text += f"\nالقوة النسبية مقابل المؤشر: {rs_pct:+.1f}% ({'يتفوّق' if rs_pct > 0 else 'أضعف من السوق'})."
+            if rs_pct < 0 and trend_status == "Positive":
+                trend_status = "Neutral"
+        steps.append(EvaluationStep(title="2. الاتجاه والقوة النسبية", content=trend_text, status=trend_status))
+
+        # ===== STEP 3: Momentum + volume =====
+        momentum_points, momentum_score = [], 0
+        if 40 <= rsi <= 65:
+            momentum_points.append(f"RSI صحي ({rsi:.0f}).")
+            momentum_score += 1
+        elif rsi > 70:
+            momentum_points.append(f"RSI متضخم ({rsi:.0f}) — مخاطرة ارتداد.")
+        else:
+            momentum_points.append(f"RSI = {rsi:.0f}.")
+        if not pd.isna(macd) and not pd.isna(macd_signal):
+            if macd > macd_signal:
+                momentum_points.append("MACD فوق خط الإشارة (زخم إيجابي).")
+                momentum_score += 1
+            else:
+                momentum_points.append("MACD تحت خط الإشارة (زخم ضعيف).")
+        if volume_ratio >= 1.2:
+            momentum_points.append(f"حجم اليوم {volume_ratio:.1f}× المتوسط.")
+            momentum_score += 1
+        if obv_trend:
+            momentum_points.append(f"اتجاه OBV: {obv_trend}.")
+            if obv_trend == "صاعد":
+                momentum_score += 1
+        if weekly_aligned:
+            momentum_points.append("الإطار الأسبوعي يؤكد الاتجاه.")
+            momentum_score += 1
+        if vcp:
+            momentum_points.append("نمط انكماش تذبذب (VCP) حاضر.")
+        steps.append(EvaluationStep(
+            title="3. الزخم والحجم",
+            content="\n".join(momentum_points),
+            status="Positive" if momentum_score >= 3 else ("Neutral" if momentum_score >= 1 else "Negative"),
+        ))
+
+        # ===== STEP 4: Entry reality vs market (the critical gate) =====
+        entry_deviation_pct = round(((entry - price) / price) * 100, 2) if price else 0
+        if abs(entry_deviation_pct) <= 2:
+            entry_text = f"سعر دخولك {entry} قريب من السوق {price:.2f} (فرق {entry_deviation_pct:+.1f}%) — واقعي."
+            entry_status = "Positive"
+        elif abs(entry_deviation_pct) <= 5:
+            entry_text = f"سعر دخولك {entry} يبعد {entry_deviation_pct:+.1f}% عن السوق {price:.2f} — مقبول بحذر."
+            entry_status = "Neutral"
+        else:
+            direction = "أعلى" if entry_deviation_pct > 0 else "أدنى"
+            entry_text = (
+                f"⚠️ سعر دخولك {entry} {direction} من السوق {price:.2f} بنسبة {abs(entry_deviation_pct):.1f}%. "
+                "دخول غير واقعي — تحقّق من الرقم أو لا تطارد السعر."
+            )
+            entry_status = "Negative"
+            blockers.append(f"سعر الدخول يبعد {abs(entry_deviation_pct):.0f}% عن السوق الحالي؛ غير قابل للتنفيذ عملياً.")
+        steps.append(EvaluationStep(title="4. واقعية سعر الدخول", content=entry_text, status=entry_status))
+
+        # ===== STEP 5: Stop / target sanity =====
         risk = entry - sl
         reward = target - entry
-        rr = round(reward / risk, 2) if risk > 0 else 0
-        
-        risk_status = "Positive" if rr >= 1.5 else "Negative"
-        risk_content = f"معدل الربح للمخاطرة: {rr}. "
-        if rr < 1.5:
-            risk_content += "المخاطرة عالية جداً مقارنة بالربح المستهدف."
+        risk_pct = (risk / entry) * 100 if entry else 0
+        sanity_points, sanity_status = [], "Positive"
+        if risk <= 0:
+            sanity_points.append("وقف الخسارة عند/فوق الدخول — غير صالح.")
+            sanity_status = "Negative"
+            blockers.append("وقف الخسارة لا يحمي رأس المال (عند أو فوق الدخول).")
         else:
-            risk_content += "توزيع المخاطرة جيد ومنطقي."
-        
-        risk_step = EvaluationStep(
-            title="4. تقييم المخاطر",
-            content=risk_content,
-            status=risk_status
-        )
-
-        # 5. Smart Money Perspective
-        vol_avg_series = ta.sma(df["Volume"], length=20)
-        vol_avg = vol_avg_series.iloc[-1] if vol_avg_series is not None and len(vol_avg_series) > 0 else 0
-        last_vol = last["Volume"]
-        sm_content = ""
-        if vol_avg > 0 and last_vol > vol_avg * 1.5:
-            sm_content = "يوجد دخول سيولة ذكية واضحة (حجم تداول عالٍ)."
-            score += 2
+            if risk_pct > 8:
+                sanity_points.append(f"مسافة الوقف واسعة جداً ({risk_pct:.1f}%) — خسارة محتملة كبيرة.")
+                sanity_status = "Negative"
+                blockers.append(f"المخاطرة لكل سهم {risk_pct:.0f}% أوسع من الحد المنطقي (~8%).")
+            elif risk_pct < 1.5:
+                sanity_points.append(f"مسافة الوقف ضيقة ({risk_pct:.1f}%) — خطر الخروج المبكر بالضجيج.")
+                sanity_status = "Neutral"
+            else:
+                sanity_points.append(f"مسافة الوقف منطقية ({risk_pct:.1f}%).")
+        if risk > 0 and support * 0.99 <= sl <= support * 1.02:
+            sanity_points.append(f"الوقف قرب دعم فعلي ({support}).")
+        elif risk > 0 and sl > support:
+            sanity_points.append(f"الوقف ({sl}) أعلى من الدعم ({support}) — قد يُضرب قبل اختبار الدعم.")
+        if target > resistance:
+            sanity_points.append(f"الهدف ({target}) فوق المقاومة ({resistance}) — يتطلب اختراقاً مؤكداً.")
+            if sanity_status == "Positive":
+                sanity_status = "Neutral"
         else:
-            sm_content = "حجم التداول اعتيادي، لا توجد إشارات قوية لتراكم السيولة حالياً."
-            
-        sm_step = EvaluationStep(
-            title="5. منظور الأموال الذكية",
-            content=sm_content,
-            status="Positive" if last_vol > vol_avg else "Neutral"
-        )
+            sanity_points.append(f"الهدف ({target}) دون المقاومة ({resistance}) — واقعي.")
+        steps.append(EvaluationStep(title="5. منطقية الوقف والهدف", content="\n".join(sanity_points), status=sanity_status))
 
-        # 6. Trade Quality Score
-        final_score = min(max(score + int(rr), 1), 10)
-        recommendation = "نعم (YES)" if final_score >= 7 else "لا (NO)"
-        
-        score_step = EvaluationStep(
-            title="6. درجة جودة الصفقة",
-            content=f"الدرجة النهائية: {final_score}/10. التوصية: {recommendation}",
-            status="Positive" if final_score >= 7 else "Negative"
-        )
+        # ===== STEP 6: Net-of-cost reward/risk =====
+        gross_rr = round(reward / risk, 2) if risk > 0 else 0
+        net_rr = round(net_result_r(entry, target, risk), 2) if risk > 0 else 0
+        if risk > 0:
+            rr_text = f"العائد/المخاطرة الإجمالي {gross_rr}، والصافي بعد العمولة والانزلاق {net_rr}."
+            if net_rr >= MIN_RISK_REWARD:
+                rr_status = "Positive"
+            else:
+                rr_status = "Negative"
+                rr_text += f" أقل من الحد المقبول ({MIN_RISK_REWARD})."
+                blockers.append(f"العائد/المخاطرة الصافي {net_rr} دون الحد المقبول {MIN_RISK_REWARD}.")
+        else:
+            rr_text, rr_status = "لا يمكن حساب العائد/المخاطرة لأن الوقف غير صالح.", "Negative"
+        steps.append(EvaluationStep(title="6. العائد/المخاطرة الصافي", content=rr_text, status=rr_status))
 
-        # 7. Suggestions
-        suggestions = []
-        if rr < 1.5:
-            suggestions.append("ارفع الهدف أو قلص وقف الخسارة لتحسين نسبة المخاطرة.")
-        if rsi > 65:
-            suggestions.append("انتظر تهدئة المؤشرات (RSI) قبل الدخول.")
-        if price < sma50:
-            suggestions.append("لا تدخل حتى يغلق السعر فوق متوسط 50 يوم للتأكيد.")
-        
-        sug_step = EvaluationStep(
-            title="7. مقترحات التحسين",
-            content="\n".join(suggestions) if suggestions else "الصفقة مدروسة بشكل جيد فنيًا.",
-            status="Neutral"
+        # ===== STEP 7: Earnings risk =====
+        earnings_date = self._next_earnings_date(ticker)
+        if earnings_date is not None:
+            days_away = (earnings_date - self.analysis_date).days
+            if 0 <= days_away <= 10:
+                steps.append(EvaluationStep(
+                    title="7. مخاطر الأرباح",
+                    content=f"⚠️ إعلان النتائج خلال {days_away} يوم ({earnings_date.strftime('%Y-%m-%d')}). فجوة الأرباح خطر كبير على صفقة سوينغ.",
+                    status="Negative",
+                ))
+                blockers.append("إعلان أرباح ضمن أفق الصفقة؛ خطر فجوة عالية.")
+            else:
+                steps.append(EvaluationStep(
+                    title="7. مخاطر الأرباح",
+                    content=f"أقرب إعلان أرباح {earnings_date.strftime('%Y-%m-%d')} (خارج أفق الصفقة).",
+                    status="Positive",
+                ))
+
+        # ===== Scoring: setup_quality (stock) vs price_quality (user inputs) =====
+        setup_quality = 0
+        setup_quality += 35 if is_full_uptrend else (18 if is_basic_uptrend else 0)
+        setup_quality += 18 if (rs_pct is not None and rs_pct > 0) else (6 if rs_pct is not None else 0)
+        setup_quality += 12 if 40 <= rsi <= 65 else 4
+        setup_quality += 10 if (not pd.isna(macd) and not pd.isna(macd_signal) and macd > macd_signal) else 0
+        setup_quality += 10 if (volume_ratio >= 1.2 or obv_trend == "صاعد") else 0
+        setup_quality += 10 if weekly_aligned else 0
+        setup_quality += 5 if vcp else 0
+        setup_quality = min(setup_quality, 100)
+
+        price_quality = 0
+        if abs(entry_deviation_pct) <= 2:
+            price_quality += 35
+        elif abs(entry_deviation_pct) <= 5:
+            price_quality += 18
+        if risk > 0:
+            if 1.5 <= risk_pct <= 5:
+                price_quality += 20
+            elif risk_pct < 1.5:
+                price_quality += 12
+            elif risk_pct <= 8:
+                price_quality += 8
+        if net_rr >= 2:
+            price_quality += 25
+        elif net_rr >= MIN_RISK_REWARD:
+            price_quality += 18
+        if risk > 0 and sl <= support * 1.02:
+            price_quality += 10
+        if target <= resistance * 1.005:
+            price_quality += 10
+        price_quality = min(price_quality, 100)
+
+        overall = (setup_quality + price_quality) / 2
+        final_score = max(1, min(10, round(overall / 10)))
+        if blockers:
+            final_score = min(final_score, 3)
+        recommendation = "نعم (YES)" if (final_score >= 7 and not blockers) else "لا (NO)"
+
+        steps.append(EvaluationStep(
+            title="8. درجة جودة الصفقة",
+            content=(
+                f"جودة الإعداد (السهم): {setup_quality}/100 — جودة الأسعار المُدخلة: {price_quality}/100.\n"
+                f"الدرجة النهائية: {final_score}/10. التوصية: {recommendation}."
+            ),
+            status="Positive" if recommendation.startswith("نعم") else "Negative",
+        ))
+
+        # ===== STEP 9: Suggestions =====
+        suggestions = list(blockers)
+        if not is_full_uptrend and is_basic_uptrend:
+            suggestions.append("انتظر اكتمال بنية الاتجاه (50>150>200) لإشارة أقوى.")
+        if rs_pct is not None and rs_pct < 0:
+            suggestions.append("اختر أسهماً تتفوّق على المؤشر (قوة نسبية موجبة).")
+        if risk > 0 and net_rr < 2 and abs(entry_deviation_pct) <= 5:
+            suggestions.append("حسّن العائد/المخاطرة: قرّب الوقف لدعم أقرب أو ارفع الهدف لمقاومة منطقية.")
+        if not suggestions:
+            suggestions.append("الصفقة متّسقة فنياً وسعرياً ضمن الحدود.")
+        steps.append(EvaluationStep(
+            title="9. مقترحات التحسين",
+            content="\n".join(dict.fromkeys(suggestions)),
+            status="Neutral",
+        ))
+
+        summary = (
+            f"جودة الإعداد {setup_quality}/100 وجودة الأسعار {price_quality}/100 ← {final_score}/10. "
+            + ("الصفقة قابلة للتنفيذ ضمن الخطة." if recommendation.startswith("نعم") else "يوجد ما يمنع الدخول؛ راجع المقترحات.")
         )
 
         return {
-            "stock_name": get_stock_display_name(ticker),
+            "stock_name": stock_name,
             "ticker": ticker,
             "current_price": round(float(price), 2),
             "score": final_score,
             "recommendation": recommendation,
-            "steps": [market_step, sector_step, tech_step, risk_step, sm_step, score_step, sug_step],
-            "summary": f"بناءً على المعطيات الفنية، هذه الصفقة حصلت على تقييم {final_score}/10. " + 
-                       ("تعتبر فرصة جيدة للمتابعة." if final_score >= 7 else "يُنصح بالحذر والبحث عن فرص أفضل.")
+            "steps": steps,
+            "summary": summary,
+            "setup_quality": setup_quality,
+            "price_quality": price_quality,
+            "entry_deviation_pct": entry_deviation_pct,
+            "net_risk_reward": net_rr,
+            "blockers": blockers,
         }
 
     def backtest_ticker(self, ticker: str, max_hold_days: int = 10) -> BacktestSummary:
@@ -739,7 +1294,8 @@ class TasiScanner:
                     outcome = "هدف"
                     break
 
-            result_r = round((exit_price - entry_price) / initial_risk, 2)
+            result_r = round(net_result_r(entry_price, exit_price, initial_risk), 2)
+            gross_r = round(gross_result_r(entry_price, exit_price, initial_risk), 2)
             trades.append(
                 BacktestTrade(
                     ticker=ticker,
@@ -751,11 +1307,13 @@ class TasiScanner:
                     exit_date=exit_date,
                     exit_price=round(float(exit_price), 2),
                     result_r=result_r,
+                    gross_result_r=gross_r,
                     outcome=outcome,
                 )
             )
 
         results = [trade.result_r for trade in trades]
+        gross_results = [trade.gross_result_r for trade in trades]
         wins = [value for value in results if value > 0]
         losses = [value for value in results if value < 0]
         gross_profit = sum(wins)
@@ -769,12 +1327,16 @@ class TasiScanner:
             peak = max(peak, equity)
             max_drawdown = min(max_drawdown, equity - peak)
 
+        net_avg = round(sum(results) / len(results), 2) if results else 0
+        gross_avg = round(sum(gross_results) / len(gross_results), 2) if gross_results else 0
         return BacktestSummary(
             ticker=ticker,
             trades=len(trades),
             win_rate=round((len(wins) / len(trades)) * 100, 1) if trades else 0,
-            average_r=round(sum(results) / len(results), 2) if results else 0,
-            expectancy_r=round(sum(results) / len(results), 2) if results else 0,
+            average_r=net_avg,
+            gross_average_r=gross_avg,
+            cost_per_trade_r=round(gross_avg - net_avg, 2),
+            expectancy_r=net_avg,
             profit_factor=round(gross_profit / gross_loss, 2) if gross_loss > 0 else round(gross_profit, 2),
             max_drawdown_r=round(abs(max_drawdown), 2),
             sample=trades[-20:],
@@ -784,7 +1346,9 @@ class TasiScanner:
         print(f"Downloading data for {len(self.tickers)} stocks from Yahoo Finance...")
         bulk_data = self.fetch_bulk_data()
         market_regime = self.assess_market_regime(bulk_data)
-        
+        min_score = self.min_score_for_regime(market_regime)
+        rs_map = self.compute_relative_strength(bulk_data)
+
         data_date = self.analysis_date.strftime("%Y-%m-%d")
         if not bulk_data.empty:
             max_date = bulk_data.index.max()
@@ -812,7 +1376,9 @@ class TasiScanner:
                         )
                         continue
                     fresh_data_count += 1
-                    analysis = self.analyze_ticker_data(ticker, ticker_df)
+                    analysis = self.analyze_ticker_data(
+                        ticker, ticker_df, min_score=min_score, rs_info=rs_map.get(ticker)
+                    )
                     if analysis:
                         all_results.append(analysis)
                 else:
@@ -825,12 +1391,14 @@ class TasiScanner:
             "fresh_data_count": fresh_data_count,
             "stale_data_count": stale_data_count,
             "missing_data_count": missing_data_count,
+            "applied_min_score": min_score,
         }
 
         # Sort results: Confidence level weight + RR ratio
         def get_sort_key(x):
             conf_weight = {"عالية": 2, "متوسطة": 1}.get(x.confidence_level, 0)
-            return (x.score, conf_weight, x.risk_reward_ratio)
+            # RS is a primary tiebreaker after score: lead with the strongest names.
+            return (x.score, x.rs_rating or 0, conf_weight, x.risk_reward_ratio)
 
         sorted_results = sorted(
             all_results, 
@@ -840,5 +1408,12 @@ class TasiScanner:
         
         top_3 = sorted_results[:3]
         others = sorted_results[3:]
-        
+        # In a weak broad market, stay selective: cap the extra candidates list.
+        if market_regime.score < WEAK_MARKET_SCORE:
+            others = others[:WEAK_MARKET_MAX_RESULTS]
+
+        # Earnings risk only matters for what we actually surface, so flag the
+        # final shortlist (keeps network calls to a handful of tickers).
+        self._flag_earnings_risk(top_3 + others)
+
         return top_3, others, data_date, market_regime

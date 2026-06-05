@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>متابعة الترشيحات | TASI Analyst</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --card-bg: #1e293b;
+            --accent-green: #10b981;
+            --accent-red: #ef4444;
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --border-color: #334155;
+        }
+
+        body {
+            font-family: 'Cairo', sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-primary);
+            margin: 0;
+            min-height: 100vh;
+        }
+
+        header {
+            padding: 2rem;
+            text-align: center;
+            background: #1e293b;
+            border-bottom: 2px solid var(--accent-green);
+        }
+
+        .container {
+            max-width: 1200px;
+            margin: 2rem auto;
+            padding: 0 1rem;
+        }
+
+        .controls {
+            display: grid;
+            grid-template-columns: 2fr 1fr 1fr auto;
+            gap: 0.8rem;
+            align-items: end;
+            margin-bottom: 1rem;
+        }
+
+        label { color: var(--text-secondary); font-size: 0.85rem; font-weight: 700; display: block; margin-bottom: 0.35rem; }
+        input {
+            width: 100%;
+            box-sizing: border-box;
+            background: #0f172a;
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 0.5rem;
+            padding: 0.8rem;
+            font-family: 'Cairo', sans-serif;
+        }
+
+        button {
+            background: var(--accent-green);
+            color: white;
+            border: none;
+            border-radius: 0.5rem;
+            padding: 0.85rem 1.2rem;
+            font-family: 'Cairo', sans-serif;
+            font-weight: 800;
+            cursor: pointer;
+        }
+
+        .summary {
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 0.75rem;
+            padding: 1rem;
+            margin-bottom: 1rem;
+            color: var(--text-secondary);
+            font-weight: 700;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            background: var(--card-bg);
+            border-radius: 0.75rem;
+            overflow: hidden;
+        }
+
+        th, td {
+            padding: 0.9rem;
+            border-bottom: 1px solid var(--border-color);
+            text-align: right;
+            vertical-align: top;
+            font-size: 0.9rem;
+        }
+
+        th {
+            color: var(--text-secondary);
+            background: rgba(15, 23, 42, 0.6);
+            font-size: 0.82rem;
+        }
+
+        .status {
+            display: inline-block;
+            padding: 0.25rem 0.55rem;
+            border-radius: 0.4rem;
+            font-weight: 800;
+            font-size: 0.78rem;
+        }
+
+        .ok { background: rgba(16, 185, 129, 0.16); color: var(--accent-green); }
+        .bad { background: rgba(239, 68, 68, 0.16); color: var(--accent-red); }
+        .wait { background: rgba(245, 158, 11, 0.14); color: #fbbf24; }
+        .open { background: rgba(59, 130, 246, 0.14); color: #93c5fd; }
+
+        .nav { margin-bottom: 1.5rem; }
+        .nav a { color: var(--accent-green); text-decoration: none; font-weight: 700; }
+
+        @media (max-width: 800px) {
+            .controls { grid-template-columns: 1fr; }
+            table { display: block; overflow-x: auto; }
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>متابعة أداء الترشيحات</h1>
+        <p>تحقق تلقائي من الهدف والوقف وحالة الدخول بعد صدور الترشيح</p>
+    </header>
+    <div class="container">
+        <div class="nav"><a href="/">← العودة للوحة الفحص</a></div>
+        <div class="controls">
+            <div>
+                <label>رموز محددة، اختيارية</label>
+                <input id="tickers" placeholder="2222.SR,3080.SR,2230.SR">
+            </div>
+            <div>
+                <label>رقم الفحص، اختياري</label>
+                <input id="scanId" type="number" placeholder="14">
+            </div>
+            <div>
+                <label>أقصى مدة متابعة</label>
+                <input id="maxHold" type="number" value="10">
+            </div>
+            <button onclick="loadPerformance()">تحديث</button>
+        </div>
+        <div id="summary" class="summary">اضغط تحديث لعرض النتائج.</div>
+        <table>
+            <thead>
+                <tr>
+                    <th>السهم</th>
+                    <th>تاريخ الترشيح</th>
+                    <th>الدخول / الوقف / الهدف</th>
+                    <th>الحالي</th>
+                    <th>أعلى / أدنى</th>
+                    <th>العائد</th>
+                    <th>R</th>
+                    <th>الحالة</th>
+                </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+        </table>
+    </div>
+    <script>
+        function statusClass(status) {
+            if (status.includes("ناجحة")) return "ok";
+            if (status.includes("فاشلة")) return "bad";
+            if (status.includes("لم يتفعل") || status.includes("بانتظار")) return "wait";
+            return "open";
+        }
+
+        async function loadPerformance() {
+            const tickers = document.getElementById('tickers').value.trim();
+            const scanId = document.getElementById('scanId').value.trim();
+            const maxHold = document.getElementById('maxHold').value.trim() || "10";
+            const params = new URLSearchParams();
+            if (tickers) params.set("tickers", tickers);
+            if (scanId) params.set("scan_id", scanId);
+            params.set("max_hold_days", maxHold);
+
+            document.getElementById('summary').innerText = "جاري التحقق...";
+            const response = await fetch(`/api/recommendations/performance?${params.toString()}`);
+            const data = await response.json();
+            document.getElementById('summary').innerText = data.summary;
+            const rows = document.getElementById('rows');
+            rows.innerHTML = "";
+            data.items.forEach(item => {
+                rows.innerHTML += `
+                    <tr>
+                        <td><strong>${item.stock_name}</strong><br><span style="color: var(--text-secondary)">${item.ticker}</span></td>
+                        <td>${item.signal_date}<br><span style="color: var(--text-secondary)">فحص #${item.scan_id}</span></td>
+                        <td>${item.entry_price} / ${item.stop_loss} / ${item.target_price}</td>
+                        <td>${item.current_price ?? "-"}<br><span style="color: var(--text-secondary)">${item.latest_price_date ?? ""}</span></td>
+                        <td>${item.highest_price ?? "-"} / ${item.lowest_price ?? "-"}</td>
+                        <td>${item.unrealized_return_pct ?? "-"}%</td>
+                        <td>${item.result_r ?? "-"}</td>
+                        <td><span class="status ${statusClass(item.status)}">${item.status}</span><br><span style="color: var(--text-secondary)">${(item.notes || []).join(" ")}</span></td>
+                    </tr>
+                `;
+            });
+        }
+
+        loadPerformance();
+    </script>
+</body>
+</html>

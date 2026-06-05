@@ -12,9 +12,12 @@ os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join(tempfile.gettempdir(), "ta
 
 import pandas_ta as ta
 from market_calendar import filter_to_analysis_date
+from sklearn.base import clone
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -214,9 +217,30 @@ def train_swing_models(request: MLTrainRequest) -> MLTrainResponse:
     if dataset["target"].nunique() < 2:
         raise ValueError("بيانات التدريب تحتوي على فئة واحدة فقط؛ زد عدد الأسهم أو غيّر شروط الهدف/الوقف.")
 
-    split = int(len(dataset) * 0.75)
-    train = dataset.iloc[:split]
-    test = dataset.iloc[split:]
+    # Time-ordered split with purge + embargo (López de Prado). Each label looks
+    # `horizon_days` trading days ahead, so rows near the split share future
+    # candles. Without a gap, that overlap leaks the test period into training
+    # and inflates ROC-AUC. We split on the date axis, drop training rows whose
+    # label window reaches into the test side (purge), and skip an embargo band
+    # right after the split. Calendar cushion ~2x the horizon covers the
+    # Fri/Sat Saudi weekend and holidays between trading days.
+    unique_dates = pd.DatetimeIndex(dataset.index.unique()).sort_values()
+    split_date = unique_dates[int(len(unique_dates) * 0.75)]
+    purge_gap = pd.Timedelta(days=request.horizon_days * 2)
+    embargo_gap = pd.Timedelta(days=request.horizon_days)
+
+    train = dataset[dataset.index <= (split_date - purge_gap)]
+    test = dataset[dataset.index >= (split_date + embargo_gap)]
+    if len(train) < 80 or len(test) < 30:
+        raise ValueError(
+            "بعد تطبيق فجوة منع التسرب (purge/embargo) لم تبقَ بيانات كافية. "
+            "وسّع قائمة الأسهم أو قلّل أفق الصفقة (horizon_days)."
+        )
+    if train["target"].nunique() < 2 or test["target"].nunique() < 2:
+        raise ValueError(
+            "بعد التقسيم الزمني أصبحت إحدى المجموعتين بفئة واحدة؛ زد عدد الأسهم أو غيّر شروط الهدف/الوقف."
+        )
+
     x_train = train[FEATURE_NAMES]
     y_train = train["target"].astype(int)
     x_test = test[FEATURE_NAMES]
@@ -251,6 +275,23 @@ def train_swing_models(request: MLTrainRequest) -> MLTrainResponse:
     best_metric = max(metrics, key=lambda item: item.roc_auc if item.roc_auc is not None else item.accuracy)
     best_model = candidates[best_metric.model]
     best_auc = best_metric.roc_auc or 0
+
+    # Calibrate the chosen model so a reported 70% actually hits ~70% of the time.
+    # Raw RF/GB scores are not probabilities. Sigmoid (Platt) is robust on smaller
+    # samples; TimeSeriesSplit keeps the calibration folds time-ordered (no leak).
+    calibrated_model = None
+    try:
+        positives = int(y_train.sum())
+        n_splits = min(3, max(2, positives // 10))
+        calibrated_model = CalibratedClassifierCV(
+            clone(candidates[best_metric.model]),
+            method="sigmoid",
+            cv=TimeSeriesSplit(n_splits=n_splits),
+        )
+        calibrated_model.fit(x_train, y_train)
+    except Exception as exc:
+        print(f"Probability calibration failed, using raw model: {exc}")
+        calibrated_model = None
     best_lift = best_metric.lift_over_baseline or 0
     is_usable = best_auc >= request.min_roc_auc and best_lift >= request.min_precision_lift
     warning = None
@@ -265,6 +306,7 @@ def train_swing_models(request: MLTrainRequest) -> MLTrainResponse:
         "model_name": request.model_name,
         "best_model": best_metric.model,
         "models": candidates,
+        "calibrated_model": calibrated_model,
         "feature_names": FEATURE_NAMES,
         "horizon_days": request.horizon_days,
         "target_return_pct": request.target_return_pct,
@@ -310,7 +352,8 @@ def predict_latest(ticker: str, model_name: str = "swing_success") -> MLPredicti
     if artifact.get("setup_filter", False) and not bool(_setup_mask(latest).iloc[0]):
         raise ValueError("السهم لا يطابق فلتر الإعداد الفني المستخدم في تدريب النموذج.")
     best_model_name = artifact["best_model"]
-    model = artifact["models"][best_model_name]
+    # Prefer the calibrated model so the surfaced probability is decision-grade.
+    model = artifact.get("calibrated_model") or artifact["models"][best_model_name]
     probability = float(model.predict_proba(latest[artifact["feature_names"]])[:, 1][0])
 
     if probability >= 0.65:

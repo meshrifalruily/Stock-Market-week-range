@@ -12,6 +12,7 @@ from models import (
     StrategyPerformanceResponse,
 )
 from storage import get_connection
+from trading_costs import net_result_r
 
 
 TRACKING_STATUSES = {
@@ -170,7 +171,7 @@ def _evaluate_row(row: dict, max_hold_days: int) -> RecommendationPerformanceIte
     max_favorable_pct = ((highest - entry) / entry) * 100 if entry_triggered else None
     max_adverse_pct = ((lowest - entry) / entry) * 100 if entry_triggered else None
     reference_price = exit_price if exit_price is not None else latest_close
-    result_r = ((reference_price - entry) / risk) if entry_triggered and risk > 0 else None
+    result_r = net_result_r(entry, reference_price, risk) if entry_triggered and risk > 0 else None
 
     return RecommendationPerformanceItem(
         scan_id=row["scan_id"],

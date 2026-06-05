@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>أداء الاستراتيجية | TASI Analyst</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --card-bg: #1e293b;
+            --accent-green: #10b981;
+            --accent-red: #ef4444;
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --border-color: #334155;
+        }
+        body { font-family: 'Cairo', sans-serif; background: var(--bg-color); color: var(--text-primary); margin: 0; min-height: 100vh; }
+        header { padding: 2rem; text-align: center; background: #1e293b; border-bottom: 2px solid var(--accent-green); }
+        .container { max-width: 1200px; margin: 2rem auto; padding: 0 1rem; }
+        .nav { margin-bottom: 1.5rem; }
+        .nav a { color: var(--accent-green); text-decoration: none; font-weight: 700; }
+        .controls { display: grid; grid-template-columns: 1fr 1fr auto; gap: 0.8rem; align-items: end; margin-bottom: 1rem; }
+        label { color: var(--text-secondary); font-size: 0.85rem; font-weight: 700; display: block; margin-bottom: 0.35rem; }
+        input { width: 100%; box-sizing: border-box; background: #0f172a; color: var(--text-primary); border: 1px solid var(--border-color); border-radius: 0.5rem; padding: 0.8rem; font-family: 'Cairo', sans-serif; }
+        button { background: var(--accent-green); color: white; border: none; border-radius: 0.5rem; padding: 0.85rem 1.2rem; font-family: 'Cairo', sans-serif; font-weight: 800; cursor: pointer; }
+        .summary { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 0.75rem; padding: 1rem; margin-bottom: 1rem; color: var(--text-secondary); font-weight: 700; }
+        .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; margin-bottom: 1rem; }
+        .metric { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 0.75rem; padding: 1rem; }
+        .metric span { color: var(--text-secondary); display: block; font-size: 0.8rem; margin-bottom: 0.35rem; }
+        .metric strong { font-size: 1.5rem; color: var(--accent-green); }
+        table { width: 100%; border-collapse: collapse; background: var(--card-bg); border-radius: 0.75rem; overflow: hidden; margin-bottom: 1.5rem; }
+        th, td { padding: 0.9rem; border-bottom: 1px solid var(--border-color); text-align: right; font-size: 0.9rem; }
+        th { color: var(--text-secondary); background: rgba(15, 23, 42, 0.6); font-size: 0.82rem; }
+        h2 { font-size: 1.2rem; margin: 1.5rem 0 0.8rem; color: var(--accent-green); }
+        @media (max-width: 800px) { .controls, .metrics { grid-template-columns: 1fr; } table { display: block; overflow-x: auto; } }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>لوحة أداء الاستراتيجية</h1>
+        <p>قياس نسبة النجاح، متوسط R، Profit Factor، وأداء كل نوع ترشيح</p>
+    </header>
+    <div class="container">
+        <div class="nav"><a href="/">← العودة للوحة الفحص</a></div>
+        <div class="controls">
+            <div>
+                <label>عدد الترشيحات الأخيرة</label>
+                <input id="limit" type="number" value="200">
+            </div>
+            <div>
+                <label>أقصى مدة متابعة</label>
+                <input id="maxHold" type="number" value="10">
+            </div>
+            <button onclick="loadStrategy()">تحديث</button>
+        </div>
+        <div id="summary" class="summary">جاري التحميل...</div>
+        <div class="metrics">
+            <div class="metric"><span>نسبة النجاح</span><strong id="winRate">-</strong></div>
+            <div class="metric"><span>متوسط R</span><strong id="avgR">-</strong></div>
+            <div class="metric"><span>Profit Factor</span><strong id="pf">-</strong></div>
+            <div class="metric"><span>الصفقات المغلقة</span><strong id="closed">-</strong></div>
+        </div>
+        <h2>الأداء حسب نوع الفرصة</h2>
+        <table>
+            <thead><tr><th>النوع</th><th>الإجمالي</th><th>المغلقة</th><th>ناجحة</th><th>فاشلة</th><th>Win Rate</th><th>Avg R</th><th>PF</th></tr></thead>
+            <tbody id="groups"></tbody>
+        </table>
+        <h2>أفضل الترشيحات</h2>
+        <table>
+            <thead><tr><th>السهم</th><th>النوع</th><th>التاريخ</th><th>الحالة</th><th>R</th><th>العائد الحالي</th></tr></thead>
+            <tbody id="best"></tbody>
+        </table>
+        <h2>أسوأ الترشيحات</h2>
+        <table>
+            <thead><tr><th>السهم</th><th>النوع</th><th>التاريخ</th><th>الحالة</th><th>R</th><th>العائد الحالي</th></tr></thead>
+            <tbody id="worst"></tbody>
+        </table>
+    </div>
+    <script>
+        function tradeRow(item) {
+            return `<tr>
+                <td><strong>${item.stock_name}</strong><br><span style="color: var(--text-secondary)">${item.ticker}</span></td>
+                <td>${item.setup_type || "-"}</td>
+                <td>${item.signal_date}</td>
+                <td>${item.status}</td>
+                <td>${item.result_r ?? "-"}</td>
+                <td>${item.unrealized_return_pct ?? "-"}%</td>
+            </tr>`;
+        }
+
+        async function loadStrategy() {
+            const params = new URLSearchParams();
+            params.set("limit", document.getElementById('limit').value || "200");
+            params.set("max_hold_days", document.getElementById('maxHold').value || "10");
+            const response = await fetch(`/api/strategy/performance?${params.toString()}`);
+            const data = await response.json();
+            document.getElementById('summary').innerText = data.summary;
+            document.getElementById('winRate').innerText = data.win_rate + "%";
+            document.getElementById('avgR').innerText = data.average_r;
+            document.getElementById('pf').innerText = data.profit_factor;
+            document.getElementById('closed').innerText = data.closed_trades + "/" + data.total_recommendations;
+            document.getElementById('groups').innerHTML = data.by_setup_type.map(g => `
+                <tr><td>${g.name}</td><td>${g.total}</td><td>${g.closed}</td><td>${g.successful}</td><td>${g.failed}</td><td>${g.win_rate}%</td><td>${g.average_r}</td><td>${g.profit_factor}</td></tr>
+            `).join('');
+            document.getElementById('best').innerHTML = data.best_trades.map(tradeRow).join('');
+            document.getElementById('worst').innerHTML = data.worst_trades.map(tradeRow).join('');
+        }
+        loadStrategy();
+    </script>
+</body>
+</html>

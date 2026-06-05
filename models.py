@@ -30,6 +30,19 @@ class StockAnalysis(BaseModel):
     quality_warnings: List[str] = Field(default_factory=list)
     ml_success_probability: Optional[float] = None
     ml_model_signal: Optional[str] = None
+    # Axis 2: professional swing-trading signals
+    rs_rating: Optional[int] = None              # 1-99 percentile vs the universe
+    relative_strength_pct: Optional[float] = None  # weighted out/under-performance vs index
+    weekly_trend_aligned: Optional[bool] = None    # multi-timeframe confirmation
+    vcp_detected: bool = False                     # volatility contraction pattern
+    pocket_pivot: bool = False                     # institutional accumulation footprint
+    obv_trend: Optional[str] = None                # OBV direction: صاعد/هابط/محايد
+    up_down_volume_ratio: Optional[float] = None   # up-day vs down-day volume
+    # Axis 3: trade-management plan
+    trail_method: Optional[str] = None
+    scale_out_plan: List[str] = Field(default_factory=list)
+    earnings_in_horizon: Optional[bool] = None
+    next_earnings_date: Optional[str] = None
 
 class MarketRegime(BaseModel):
     status: str
@@ -52,6 +65,7 @@ class ScanResponse(BaseModel):
     fresh_data_count: int = 0
     stale_data_count: int = 0
     missing_data_count: int = 0
+    applied_min_score: int = 82
 
 class TradeSetupRequest(BaseModel):
     ticker: str
@@ -72,6 +86,11 @@ class EvaluationResponse(BaseModel):
     recommendation: str  # YES or NO
     steps: List[EvaluationStep]
     summary: str
+    setup_quality: Optional[int] = None       # 0-100: quality of the stock as an opportunity
+    price_quality: Optional[int] = None        # 0-100: quality of the user's entry/stop/target
+    entry_deviation_pct: Optional[float] = None  # entry vs current market price
+    net_risk_reward: Optional[float] = None      # R/R after costs
+    blockers: List[str] = Field(default_factory=list)  # hard reasons to reject
 
 class PositionSizeRequest(BaseModel):
     account_size: float = Field(gt=0)
@@ -93,6 +112,48 @@ class PositionSizeResponse(BaseModel):
     position_value_percent: float
     warning: Optional[str] = None
 
+class PortfolioPositionInput(BaseModel):
+    ticker: str
+    entry_price: float = Field(gt=0)
+    stop_loss: float = Field(gt=0)
+    shares: int = Field(gt=0)
+
+class PortfolioRiskRequest(BaseModel):
+    account_size: float = Field(gt=0)
+    positions: List[PortfolioPositionInput]
+    max_portfolio_risk_pct: Optional[float] = Field(default=None, gt=0, le=50)
+    max_sector_exposure_pct: Optional[float] = Field(default=None, gt=0, le=100)
+    max_open_positions: Optional[int] = Field(default=None, gt=0, le=100)
+
+class PortfolioPositionRisk(BaseModel):
+    ticker: str
+    stock_name: str
+    sector: str
+    position_value: float
+    weight_pct: float
+    risk_amount: float
+    risk_pct: float
+    warning: Optional[str] = None
+
+class SectorExposure(BaseModel):
+    sector: str
+    position_value: float
+    exposure_pct: float
+    position_count: int
+
+class PortfolioRiskResponse(BaseModel):
+    account_size: float
+    total_position_value: float
+    invested_pct: float
+    cash_pct: float
+    total_open_risk_amount: float
+    total_open_risk_pct: float
+    open_positions: int
+    status: str  # سليم / تحذير / خطر
+    positions: List[PortfolioPositionRisk]
+    sector_exposures: List[SectorExposure]
+    warnings: List[str] = Field(default_factory=list)
+
 class BacktestTrade(BaseModel):
     ticker: str
     signal_date: str
@@ -102,14 +163,17 @@ class BacktestTrade(BaseModel):
     target_price: float
     exit_date: str
     exit_price: float
-    result_r: float
+    result_r: float  # net of costs
+    gross_result_r: float = 0.0
     outcome: str
 
 class BacktestSummary(BaseModel):
     ticker: str
     trades: int
     win_rate: float
-    average_r: float
+    average_r: float  # net of costs
+    gross_average_r: float = 0.0
+    cost_per_trade_r: float = 0.0
     expectancy_r: float
     profit_factor: float
     max_drawdown_r: float

@@ -1,7 +1,10 @@
 import sqlite3
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, List, Optional
+
+import pandas as pd
 
 from models import MarketRegime, ScanHistoryItem, StockAnalysis
 
@@ -58,6 +61,109 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS daily_prices (
+                ticker TEXT NOT NULL,
+                date TEXT NOT NULL,
+                open REAL,
+                high REAL,
+                low REAL,
+                close REAL,
+                volume REAL,
+                PRIMARY KEY (ticker, date)
+            )
+            """
+        )
+
+
+def save_bulk_prices(bulk_data: "pd.DataFrame", tickers: Iterable[str]) -> int:
+    """Persist a bulk OHLCV snapshot (MultiIndex columns) for later reuse.
+
+    Upserts by (ticker, date) so re-running a scan refreshes rather than
+    duplicates. Returns the number of rows written.
+    """
+    if bulk_data is None or bulk_data.empty or not isinstance(bulk_data.columns, pd.MultiIndex):
+        return 0
+
+    available = set(bulk_data.columns.get_level_values(0))
+    rows = []
+    for ticker in tickers:
+        if ticker not in available:
+            continue
+        try:
+            ticker_df = bulk_data[ticker].dropna(subset=["Close"])
+        except (KeyError, ValueError):
+            continue
+        for index, row in ticker_df.iterrows():
+            try:
+                rows.append(
+                    (
+                        ticker,
+                        pd.to_datetime(index).strftime("%Y-%m-%d"),
+                        float(row["Open"]),
+                        float(row["High"]),
+                        float(row["Low"]),
+                        float(row["Close"]),
+                        float(row["Volume"]),
+                    )
+                )
+            except (TypeError, ValueError, KeyError):
+                continue
+
+    if not rows:
+        return 0
+    with get_connection() as conn:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO daily_prices (ticker, date, open, high, low, close, volume)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    return len(rows)
+
+
+def load_bulk_prices(tickers: List[str]) -> "pd.DataFrame":
+    """Rebuild a yfinance-style bulk frame (MultiIndex columns) from the cache."""
+    if not tickers:
+        return pd.DataFrame()
+
+    placeholders = ",".join("?" for _ in tickers)
+    with get_connection() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT ticker, date, open, high, low, close, volume
+            FROM daily_prices
+            WHERE ticker IN ({placeholders})
+            ORDER BY date
+            """,
+            tickers,
+        ).fetchall()
+    if not rows:
+        return pd.DataFrame()
+
+    by_ticker: dict = defaultdict(list)
+    for row in rows:
+        by_ticker[row["ticker"]].append(row)
+
+    frames = []
+    for ticker, ticker_rows in by_ticker.items():
+        index = pd.to_datetime([row["date"] for row in ticker_rows])
+        frame = pd.DataFrame(
+            {
+                "Open": [row["open"] for row in ticker_rows],
+                "High": [row["high"] for row in ticker_rows],
+                "Low": [row["low"] for row in ticker_rows],
+                "Close": [row["close"] for row in ticker_rows],
+                "Volume": [row["volume"] for row in ticker_rows],
+            },
+            index=index,
+        )
+        frame.columns = pd.MultiIndex.from_product([[ticker], frame.columns])
+        frames.append(frame)
+
+    return pd.concat(frames, axis=1)
 
 
 def save_scan_run(
