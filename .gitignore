@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+trading_app.db
+ml_artifacts/

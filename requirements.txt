@@ -6,3 +6,6 @@ pandas
 pandas_ta
 pydantic
 setuptools
+numpy
+scikit-learn
+joblib
